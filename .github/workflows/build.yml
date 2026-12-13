@@ -1,7 +1,7 @@
-name: Build Vita VPK
+name: Build Android APK
 
-# Upload PlainWalk.zip to the repo root (Add file > Upload files).
-# Every push rebuilds it into PlainWalk.vpk (see Releases / run Artifacts).
+# Upload ClaudeField.zip to the repo root (Add file > Upload files).
+# Every push rebuilds it into ClaudeField.apk (see Releases, or the run's Artifacts).
 
 on:
   push:
@@ -10,57 +10,102 @@ on:
 permissions:
   contents: write
 
+env:
+  GODOT_VERSION: "4.3"
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: vitasdk/vitasdk:latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unpack project zip
+      - name: Unpack project zip and any extra asset zips
         run: |
-          ZIP=PlainWalk.zip
-          if [ ! -f "$ZIP" ]; then ZIP=$(ls *.zip 2>/dev/null | head -n1); fi
-          if [ -z "$ZIP" ]; then echo "No .zip found in the repo root. Upload PlainWalk.zip."; exit 1; fi
-          echo "Using $ZIP"
+          ZIP=ClaudeField.zip
+          if [ ! -f "$ZIP" ]; then echo "No ClaudeField.zip in the repo root. Upload it."; exit 1; fi
           mkdir -p unpacked
-          cd unpacked
-          cmake -E tar xf "../$ZIP"
-          cd ..
-          CML=$(find unpacked -name CMakeLists.txt -not -path '*__MACOSX*' | head -n1)
-          if [ -z "$CML" ]; then echo "No CMakeLists.txt found inside $ZIP"; exit 1; fi
-          dirname "$CML" > project_dir.txt
-          echo "Project dir: $(cat project_dir.txt)"
-          find "$(cat project_dir.txt)" -type f | head -50
+          unzip -q -o "$ZIP" -d unpacked
+          PG=$(find unpacked -name project.godot -not -path '*__MACOSX*' | head -n1)
+          if [ -z "$PG" ]; then echo "No project.godot found inside $ZIP"; exit 1; fi
+          PD=$(dirname "$PG")
+          echo "$PD" > project_dir.txt
+          # Any other .zip in the repo root (assets.zip, assets2.zip, models.zip ...) is merged into the
+          # project folder. Put things under assets/ inside those zips, e.g. assets/models/boat.glb
+          for Z in *.zip; do
+            [ "$Z" = "$ZIP" ] && continue
+            echo "Merging $Z"
+            unzip -q -o "$Z" -d "$PD"
+          done
+          # A plain assets/ folder uploaded to the repo root is merged too
+          if [ -d assets ]; then mkdir -p "$PD/assets" && cp -r assets/. "$PD/assets/"; fi
+          echo "Project dir: $PD"
+          find "$PD" -type f -not -path '*/.godot/*' | head -80
 
-      - name: Build vitaGL dependencies from source
-        run: |
-          echo "VITASDK=$VITASDK"
-          git clone --depth 1 https://github.com/Rinnegatamante/vitaShaRK /tmp/vitaShaRK
-          make -C /tmp/vitaShaRK -j$(nproc) install
-          git clone --depth 1 https://github.com/Rinnegatamante/math-neon /tmp/math-neon
-          make -C /tmp/math-neon -j$(nproc) install
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
-      - name: Build vitaGL
-        run: |
-          git clone --depth 1 https://github.com/Rinnegatamante/vitaGL /tmp/vitaGL
-          make -C /tmp/vitaGL -j$(nproc) install
+      - uses: android-actions/setup-android@v3
 
-      - name: Build VPK
+      - name: Install Android SDK parts
         run: |
-          cmake -S "$(cat project_dir.txt)" -B out
-          cmake --build out -j$(nproc)
-          ls -la out/*.vpk
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "build-tools;34.0.0" "platforms;android-34" "cmake;3.10.2.4988404" "ndk;23.2.8568313"
+
+      - name: Download Godot and export templates
+        run: |
+          mkdir -p "$HOME/godot" && cd "$HOME/godot"
+          BASE=https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable
+          curl -fsSL -o godot.zip "$BASE/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          curl -fsSL -o templates.tpz "$BASE/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q godot.zip
+          mv Godot_v${GODOT_VERSION}-stable_linux.x86_64 godot
+          chmod +x godot
+          mkdir -p "$HOME/.local/share/godot/export_templates"
+          unzip -q templates.tpz -d tpl
+          mv tpl/templates "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          ls "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable" | head -30
+
+      - name: Configure Godot for Android
+        run: |
+          keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android -keystore "$HOME/debug.keystore" \
+            -storepass android -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-${GODOT_VERSION}.tres" <<EOT
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "$ANDROID_HOME"
+          export/android/java_sdk_path = "$JAVA_HOME"
+          export/android/debug_keystore = "$HOME/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOT
+          sed -i 's/^          //' "$HOME/.config/godot/editor_settings-${GODOT_VERSION}.tres"
+          cat "$HOME/.config/godot/editor_settings-${GODOT_VERSION}.tres"
+
+      - name: Import and export APK
+        run: |
+          cd "$(cat project_dir.txt)"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android
+          mkdir -p build
+          "$HOME/godot/godot" --headless --path . --import || true
+          "$HOME/godot/godot" --headless --path . --export-debug "Android" build/ClaudeField.apk
+          ls -la build
+          cp build/ClaudeField.apk "$GITHUB_WORKSPACE/ClaudeField.apk"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: PlainWalk-vpk
-          path: out/*.vpk
+          name: ClaudeField-apk
+          path: ClaudeField.apk
 
-      - name: Publish to Releases (direct .vpk download)
+      - name: Publish to Releases (direct .apk download)
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
           name: Build ${{ github.run_number }}
-          files: out/*.vpk
+          files: ClaudeField.apk
